@@ -316,3 +316,68 @@ class handler(BaseHTTPRequestHandler):
         finally:
             if cookie_file and os.path.exists(cookie_file):
                 os.remove(cookie_file)
+import io
+
+
+def _run_wsgi(handler_cls, environ, start_response):
+    method = environ.get("REQUEST_METHOD", "POST")
+    path = environ.get("PATH_INFO", "/")
+    qs = environ.get("QUERY_STRING", "")
+    full_path = f"{path}?{qs}" if qs else path
+
+    length = 0
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    body = environ["wsgi.input"].read(length) if length > 0 and environ.get("wsgi.input") else b""
+
+    status_line = "200 OK"
+    resp_headers = []
+    out_buf = io.BytesIO()
+
+    class _Adapter(handler_cls):
+        def __init__(self, req_body, out):
+            self.rfile = io.BytesIO(req_body)
+            self.wfile = out
+            self.headers = {}
+            self.command = method
+            self.path = full_path
+            self.request_version = "HTTP/1.1"
+            for k, v in environ.items():
+                if k.startswith("HTTP_"):
+                    h_name = k[5:].replace("_", "-").title()
+                    self.headers[h_name] = v
+            if environ.get("CONTENT_TYPE"):
+                self.headers["Content-Type"] = environ["CONTENT_TYPE"]
+            if environ.get("CONTENT_LENGTH"):
+                self.headers["Content-Length"] = str(environ["CONTENT_LENGTH"])
+
+        def send_response(self, code, message=None):
+            nonlocal status_line
+            reason = message or ("OK" if code == 200 else "Error")
+            status_line = f"{code} {reason}"
+
+        def send_header(self, keyword, value):
+            resp_headers.append((keyword, str(value)))
+
+        def end_headers(self):
+            pass
+
+    inst = _Adapter(body, out_buf)
+    fn = getattr(inst, f"do_{method.upper()}", None)
+    if callable(fn):
+        fn()
+    else:
+        inst.send_response(405, "Method Not Allowed")
+        inst.send_header("Content-Type", "text/plain")
+        inst.end_headers()
+        inst.wfile.write(b"Method Not Allowed")
+
+    start_response(status_line, resp_headers)
+    return [out_buf.getvalue()]
+
+
+def app(environ, start_response):
+    return _run_wsgi(handler, environ, start_response)
+
